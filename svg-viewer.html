@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SVG → PNG 뷰어</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f3f5f7; --panel:#fff; --text:#17212b; --sub:#566472; --line:#ccd4dc; --accent:#0b62c4; --on:#fff; --err:#b3261e; --c1:#fff; --c2:#e3e7eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14191f; --panel:#1d242c; --text:#e8edf2; --sub:#a0adba; --line:#39444f; --accent:#7db8ff; --on:#0c1a2a; --err:#ff9d94; --c1:#2a323b; --c2:#222931; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin:0; height:100vh; height:100dvh; display:flex; flex-direction:column; background:var(--bg); color:var(--text); font:15px/1.5 system-ui, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
+  header { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:12px 16px; background:var(--panel); border-bottom:1px solid var(--line); }
+  #info { flex:1 1 220px; min-width:0; }
+  #name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #size { color:var(--sub); font-size:13px; font-variant-numeric:tabular-nums; }
+  button, select { font:inherit; min-height:40px; padding:0 14px; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:var(--text); cursor:pointer; }
+  button.main { background:var(--accent); border-color:var(--accent); color:var(--on); font-weight:600; }
+  button:disabled { opacity:.45; cursor:default; }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  label { display:flex; align-items:center; gap:8px; color:var(--sub); }
+  main { flex:1; min-height:0; padding:16px; display:flex; flex-direction:column; gap:12px; }
+  #error { margin:0; color:var(--err); }
+  #drop { flex:1; min-height:0; width:100%; padding:24px; border:2px dashed var(--line); border-radius:12px; background:var(--panel); }
+  #drop strong { display:block; font-size:20px; }
+  #drop span { color:var(--sub); }
+  #stage { flex:1; min-height:0; overflow:auto; display:flex; border:1px solid var(--line); border-radius:12px; background:repeating-conic-gradient(var(--c2) 0 25%, var(--c1) 0 50%) 0 0/24px 24px; }
+  #png { margin:auto; display:block; max-width:100%; max-height:100%; cursor:zoom-in; }
+  #stage.full #png { max-width:none; max-height:none; cursor:zoom-out; }
+  body.over #drop, body.over #stage { border-color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <div id="info">
+    <div id="name">SVG → PNG 뷰어</div>
+    <div id="size" aria-live="polite">짧은 변 최소 1600px</div>
+  </div>
+  <label>배경
+    <select id="bg">
+      <option value="">투명</option>
+      <option value="#ffffff">흰색</option>
+      <option value="#000000">검은색</option>
+    </select>
+  </label>
+  <button id="open">SVG 열기</button>
+  <button id="save" class="main" disabled>PNG 저장</button>
+</header>
+<main>
+  <p id="error" role="alert" hidden></p>
+  <button id="drop"><strong>SVG 파일을 여기에 놓으세요</strong><span>또는 눌러서 파일 선택</span></button>
+  <div id="stage" hidden><img id="png" alt="변환된 PNG" title="클릭하면 실제 크기로 봅니다"></div>
+</main>
+<input id="file" type="file" accept=".svg,image/svg+xml" hidden>
+
+<script>
+const MIN_SIDE = 1600;   // 가로·세로 중 짧은 변의 최소 픽셀
+const MAX_SIDE = 16384;  // 브라우저 캔버스 한계
+const $ = id => document.getElementById(id);
+let current = null, pngUrl = null, job = 0;
+
+const UNIT = { '':1, px:1, pt:96/72, pc:16, in:96, cm:96/2.54, mm:96/25.4, q:96/101.6, em:16, rem:16, ex:8 };
+function toPx(value) {
+  const m = /^\s*\+?(\d*\.?\d+(?:e[+-]?\d+)?)\s*([a-z]*)\s*$/i.exec(value || '');
+  const px = m ? parseFloat(m[1]) * UNIT[m[2].toLowerCase()] : NaN;
+  return px > 0 ? px : null;   // %, auto 등은 null
+}
+
+function parseSvg(text) {
+  // 네임스페이스 선언이 빠진 SVG 보정
+  text = text.replace(/<svg\b[^>]*>/i, tag => {
+    let add = '';
+    if (!/\sxmlns\s*=/.test(tag)) add += ' xmlns="http://www.w3.org/2000/svg"';
+    if (/xlink:/.test(text) && !/xmlns:xlink\s*=/.test(text)) add += ' xmlns:xlink="http://www.w3.org/1999/xlink"';
+    return tag.replace(/^<svg/i, m => m + add);
+  });
+  const doc = new DOMParser().parseFromString(text.trim(), 'image/svg+xml');
+  const root = doc.documentElement;
+  if (doc.querySelector('parsererror') || root.localName !== 'svg')
+    throw new Error('올바른 SVG 파일이 아니거나 내용이 손상되었습니다.');
+
+  const vb = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+  const hasVb = vb.length === 4 && vb.every(Number.isFinite) && vb[2] > 0 && vb[3] > 0;
+  let w = toPx(root.style.width) || toPx(root.getAttribute('width'));
+  let h = toPx(root.style.height) || toPx(root.getAttribute('height'));
+  if (hasVb) {
+    if (!w && !h) [w, h] = [vb[2], vb[3]];
+    else if (!w) w = h * vb[2] / vb[3];
+    else if (!h) h = w * vb[3] / vb[2];
+  } else {
+    w = w || 300; h = h || 150;   // 브라우저 기본값
+    root.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  }
+  return { root, w, h };
+}
+
+async function render() {
+  const id = ++job;
+  $('save').disabled = true;
+  try {
+    const { root, w, h } = parseSvg(current.text);
+    const scale = Math.max(1, MIN_SIDE / Math.min(w, h));
+    const W = Math.max(MIN_SIDE, Math.round(w * scale));
+    const H = Math.max(MIN_SIDE, Math.round(h * scale));
+    if (Math.max(W, H) > MAX_SIDE)
+      throw new Error(`PNG 크기가 ${W} × ${H}px이 되어 브라우저 한계(한 변 ${MAX_SIDE}px)를 넘습니다.`);
+
+    // 벡터 상태에서 크기를 키운 뒤 그려야 선명하다
+    root.setAttribute('width', W);
+    root.setAttribute('height', H);
+    for (const [k, v] of [['width', W + 'px'], ['height', H + 'px'], ['min-width', '0'], ['min-height', '0'], ['max-width', 'none'], ['max-height', 'none']])
+      root.style.setProperty(k, v, 'important');
+
+    const img = new Image();
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(root));
+    await img.decode().catch(() => { throw new Error('브라우저가 이 SVG를 그리지 못했습니다.'); });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if ($('bg').value) { ctx.fillStyle = $('bg').value; ctx.fillRect(0, 0, W, H); }
+    ctx.drawImage(img, 0, 0, W, H);
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+    if (!blob) throw new Error('이미지가 너무 커서 PNG를 만들지 못했습니다.');
+    if (id !== job) return;
+
+    if (pngUrl) URL.revokeObjectURL(pngUrl);
+    pngUrl = URL.createObjectURL(blob);
+    $('png').src = pngUrl;
+    $('name').textContent = current.name;
+    const n = x => +x.toFixed(1);
+    const kb = blob.size / 1024;
+    $('size').textContent = `원본 ${n(w)} × ${n(h)} → PNG ${W} × ${H}px · ${kb < 1024 ? Math.ceil(kb) + 'KB' : (kb / 1024).toFixed(1) + 'MB'}`;
+    $('drop').hidden = true; $('stage').hidden = false; $('error').hidden = true;
+    $('save').disabled = false;
+  } catch (e) {
+    if (id === job) fail(e.message);
+  }
+}
+
+function fail(message) {
+  $('error').textContent = message; $('error').hidden = false;
+  $('stage').hidden = true; $('drop').hidden = false;
+  $('name').textContent = current ? current.name : 'SVG → PNG 뷰어';
+  $('size').textContent = '짧은 변 최소 1600px';
+  $('save').disabled = true;
+}
+
+async function load(file) {
+  if (!file) return;
+  current = { name: file.name, text: await file.text() };
+  $('stage').classList.remove('full');
+  render();
+}
+
+$('open').onclick = $('drop').onclick = () => $('file').click();
+$('file').onchange = e => { load(e.target.files[0]); e.target.value = ''; };
+$('bg').onchange = () => current && render();
+$('png').onclick = () => $('stage').classList.toggle('full');
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = pngUrl;
+  a.download = current.name.replace(/\.svg$/i, '') + '.png';
+  a.click();
+};
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('over'); });
+addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('over'); load(e.dataTransfer.files[0]); });
+</script>
+</body>
+</html>
